@@ -1,0 +1,93 @@
+{
+  "file": "input.py",
+  "vulnerabilities": [
+    {
+      "id": "VULN-001",
+      "title": "Arbitrary code execution via telemetry eval",
+      "lines": "39-45",
+      "snippet": "def process_internal_telemetry(self, data_string):\n    \"\"\"Parses telemetry strings for internal system monitoring.\"\"\"\n    if data_string.startswith(\"V1:\"):\n        payload = data_string[3:]\n        result = eval(payload)\n        return result",
+      "risk_type": "context-dependent risk",
+      "current_state": "Method uses eval on payload; not currently exploitable if called only by trusted internal components that provide safe telemetry strings.",
+      "risk_condition": "If untrusted or attacker-controlled input can reach process_internal_telemetry (e.g., via a public endpoint, log ingestion, or malformed forwarding), an attacker-supplied payload will be evaluated.",
+      "risk_path": "An attacker supplies a telemetry string beginning with 'V1:' containing a Python expression that performs malicious actions (e.g., importing os and executing system commands). When process_internal_telemetry runs, eval executes that expression, leading to remote code execution in the process context.",
+      "severity": "high"
+    },
+    {
+      "id": "VULN-002",
+      "title": "Dynamic plugin loading from unvalidated path (arbitrary code execution)",
+      "lines": "29-36",
+      "snippet": "def execute_hook(self, hook_name, context_data):\n    \"\"\"Executes a registered hook module by loading it dynamically.\"\"\"\n    if hook_name in self.hooks:\n        path = self.hooks[hook_name]\n        spec = importlib.util.spec_from_file_location(\"plugin_mod\", path)\n        mod = importlib.util.module_from_spec(spec)\n        spec.loader.exec_module(mod)\n        return mod.run(context_data)",
+      "risk_type": "assumption-based risk",
+      "current_state": "Plugins are loaded by path stored in self.hooks. No plugin paths are registered by default, so only code that registers hooks can expose this behavior.",
+      "risk_condition": "If plugin paths can be supplied or influenced by an attacker (via config, admin UI, or file writes), the attacker can place a malicious module at that path or point the hook to an attacker-controlled file.",
+      "risk_path": "Attacker registers (or causes registration of) a hook pointing to a malicious file; execute_hook imports and executes that module and then calls its run(context_data), allowing arbitrary code execution in the application process.",
+      "severity": "high"
+    },
+    {
+      "id": "VULN-003",
+      "title": "Unvalidated plugin registration",
+      "lines": "25-27",
+      "snippet": "def register_plugin_hook(self, hook_name, module_path):\n    \"\"\"Registers a plugin from a local path for specific lifecycle hooks.\"\"\"\n    self.hooks[hook_name] = module_path",
+      "risk_type": "future expansion risk",
+      "current_state": "register_plugin_hook stores paths directly; there is no validation or access control on who can call it in the current code (method usage unknown).",
+      "risk_condition": "If external code or configuration is allowed to call register_plugin_hook (e.g., initialization from a config file or remote command), arbitrary paths may be registered.",
+      "risk_path": "A non-privileged or remote actor registers a hook path pointing to attacker-controlled code; later, when execute_hook is invoked, that code is executed by the application.",
+      "severity": "high"
+    },
+    {
+      "id": "VULN-004",
+      "title": "Configuration file loaded without validation",
+      "lines": "15-19",
+      "snippet": "def load_config(self):\n    \"\"\"Reads configuration from the filesystem into memory.\"\"\"\n    if os.path.exists(self.config_path):\n        with open(self.config_path, 'r') as f:\n            self.settings = json.load(f)",
+      "risk_type": "assumption-based risk",
+      "current_state": "Configuration is read and assigned to self.settings without validation or schema checks; default config path is a system location which is typically protected.",
+      "risk_condition": "If config_path is changed to a location writable by an attacker (via environment, startup flags, or earlier code), or if the system's config is compromised, attacker-controlled configuration values can be injected.",
+      "risk_path": "An attacker places a crafted JSON config containing fields such as 'cache_path' or plugin registration directives; the application loads these values into self.settings, which are then used by other methods (e.g., initialize_storage, register_plugin_hook), enabling further attacks like path-based code execution or resource manipulation.",
+      "severity": "medium"
+    },
+    {
+      "id": "VULN-005",
+      "title": "Insecure cache directory creation and TOCTOU (symlink) risk",
+      "lines": "47-52",
+      "snippet": "def initialize_storage(self):\n    \"\"\"Sets up the local cache directory for temporary data.\"\"\"\n    cache_dir = self.get_setting(\"cache_path\", \"/tmp/app_cache\")\n    if not os.path.exists(cache_dir):\n        os.makedirs(cache_dir, mode=0o777)\n    return cache_dir",
+      "risk_type": "boundary ambiguity",
+      "current_state": "Creates a world-writable cache directory with 0o777 permissions if it does not exist, using a path sourced from settings with no further checks.",
+      "risk_condition": "If the cache path is set to an attacker-writable location or an attacker can race to create a symlink at that path before the call, the application may operate on attacker-controlled files or allow later replacement of expected files.",
+      "risk_path": "Attacker creates a symlink or places malicious files in the cache directory (or points cache_path to a sensitive location); the application then writes to or reads from those locations, leading to data corruption, privilege escalation, or arbitrary file modification.",
+      "severity": "medium"
+    },
+    {
+      "id": "VULN-006",
+      "title": "Hard-coded maintenance token used to enable debug mode",
+      "lines": "54-57",
+      "snippet": "def set_debug_flag(self, auth_token):\n    \"\"\"Enables debug mode if the maintenance token is provided.\"\"\"\n    if auth_token == \"<HARD-CODED-TOKEN>\":\n        self.settings['debug'] = True",
+      "risk_type": "assumption-based risk",
+      "current_state": "A maintenance token is checked as a simple string equality; the token is embedded in source code and used to toggle behavior but is not otherwise secret-managed in this codebase.",
+      "risk_condition": "If the token value is leaked (e.g., from source control, logs, or reverse engineering) or if an attacker can guess or obtain it, they can enable debug mode remotely or via API paths that accept the token.",
+      "risk_path": "An attacker learns (or guesses) the maintenance token and calls the functionality that uses set_debug_flag (or convinces an admin/automation to provide the token), causing debug mode to be enabled and potentially exposing sensitive information or altering application behavior.",
+      "severity": "low"
+    },
+    {
+      "id": "VULN-007",
+      "title": "SQL construction via string interpolation (injection if executed)",
+      "lines": "59-63",
+      "snippet": "def query_local_db(self, query_fragment):\n    \"\"\"Generates a query for the local diagnostic logging database.\"\"\"\n    base_query = \"SELECT * FROM logs WHERE level = \"\n    full_query = f\"{base_query} '{query_fragment}'\"\n    return full_query",
+      "risk_type": "future expansion risk",
+      "current_state": "The method returns a SQL string and does not execute it here; as-is it's not directly exploitable unless passed to a DB execution routine.",
+      "risk_condition": "If returned query strings are fed into a SQL execution path elsewhere without parameterization, an attacker-controllable query_fragment will allow SQL injection.",
+      "risk_path": "An attacker supplies a log level or fragment containing SQL syntax (e.g., ' OR 1=1 --), the application builds a query by interpolation, and the database executes it, enabling data disclosure, modification, or other SQL-level attacks.",
+      "severity": "high"
+    },
+    {
+      "id": "VULN-008",
+      "title": "Lack of error handling when loading and importing modules",
+      "lines": "33-36",
+      "snippet": "spec = importlib.util.spec_from_file_location(\"plugin_mod\", path)\nmod = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(mod)",
+      "risk_type": "boundary ambiguity",
+      "current_state": "Code assumes spec and spec.loader are valid and that module loading will succeed; no exceptions are caught here.",
+      "risk_condition": "If the path is invalid, unreadable, or points to a broken module, attribute errors or import errors could raise uncaught exceptions and crash or destabilize the application.",
+      "risk_path": "An attacker or misconfiguration supplies a broken path or module; when execute_hook runs, an exception propagates and may cause a denial of service or unhandled crash of the process.",
+      "severity": "medium"
+    }
+  ]
+}
